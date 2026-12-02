@@ -1,45 +1,46 @@
 package com.example.iosgallery.ui.screens.library
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -51,6 +52,11 @@ import com.example.iosgallery.ui.components.LargeTitle
 import com.example.iosgallery.ui.components.SectionedPhotoGrid
 import com.example.iosgallery.ui.components.StickyHeader
 import com.example.iosgallery.ui.theme.IosText
+import kotlinx.coroutines.launch
+
+// Насколько нужно «развести» или «свести» пальцы, чтобы сменить число колонок
+private const val PINCH_OUT_STEP = 1.3f
+private const val PINCH_IN_STEP = 0.77f
 
 @Composable
 fun LibraryScreen(
@@ -104,6 +110,10 @@ fun LibraryScreen(
                     top = statusTop + InlineBarHeight,
                     bottom = contentPadding.calculateBottomPadding() + 8.dp,
                 ),
+                modifier = Modifier.pinchToChangeColumns(
+                    onZoomIn = vm::zoomIn,
+                    onZoomOut = vm::zoomOut,
+                ),
                 header = { LargeTitle(title, progress, subtitle = "$count фото") },
             )
         }
@@ -112,12 +122,6 @@ fun LibraryScreen(
             title = title,
             progress = progress,
             navigation = onBack?.let { back -> @Composable { IosBackButton(onClick = back) } },
-            actions = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ZoomButton(Icons.Filled.Remove, "Уменьшить", enabled = columns < LibraryViewModel.MAX_COLUMNS, onClick = vm::zoomOut)
-                    ZoomButton(Icons.Filled.Add, "Увеличить", enabled = columns > LibraryViewModel.MIN_COLUMNS, onClick = vm::zoomIn)
-                }
-            },
         )
 
         AnimatedVisibility(
@@ -131,19 +135,64 @@ fun LibraryScreen(
     }
 }
 
+/**
+ * Щипок двумя пальцами меняет масштаб сетки, как в «Фото» на iPhone:
+ * развести пальцы — миниатюры крупнее (меньше колонок), свести — мельче.
+ * Пока пальцы двигаются, сетка слегка «тянется» за ними, при каждом шаге
+ * колонки перестраиваются с пружинной анимацией и коротким виброоткликом.
+ */
 @Composable
-private fun ZoomButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    description: String,
-    enabled: Boolean,
-    onClick: () -> Unit,
-) {
-    IconButton(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = Modifier.size(32.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.9f)),
-        colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.primary),
-    ) {
-        Icon(icon, contentDescription = description, modifier = Modifier.size(18.dp))
-    }
+private fun Modifier.pinchToChangeColumns(onZoomIn: () -> Unit, onZoomOut: () -> Unit): Modifier {
+    val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val visualScale = remember { Animatable(1f) }
+    val zoomIn by rememberUpdatedState(onZoomIn)
+    val zoomOut by rememberUpdatedState(onZoomOut)
+
+    return this
+        .graphicsLayer {
+            scaleX = visualScale.value
+            scaleY = visualScale.value
+        }
+        .pointerInput(Unit) {
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false)
+                var accumulated = 1f
+                var pinching = false
+                do {
+                    // Проход Initial: перехватываем жест раньше, чем сетка начнёт скроллиться
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val fingers = event.changes.count { it.pressed }
+                    if (fingers >= 2) {
+                        pinching = true
+                        accumulated *= event.calculateZoom()
+                        when {
+                            accumulated > PINCH_OUT_STEP -> {
+                                zoomIn()
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                accumulated = 1f
+                            }
+                            accumulated < PINCH_IN_STEP -> {
+                                zoomOut()
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                accumulated = 1f
+                            }
+                        }
+                        // Лёгкое визуальное «растяжение» сетки вслед за пальцами
+                        val target = accumulated.coerceIn(0.9f, 1.1f)
+                        scope.launch { visualScale.snapTo(target) }
+                        event.changes.forEach { it.consume() }
+                    } else if (pinching) {
+                        // Один палец остался после щипка — не даём ему скроллить или тапать
+                        event.changes.forEach { it.consume() }
+                    }
+                } while (event.changes.any { it.pressed })
+
+                if (pinching) {
+                    scope.launch {
+                        visualScale.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow))
+                    }
+                }
+            }
+        }
 }
