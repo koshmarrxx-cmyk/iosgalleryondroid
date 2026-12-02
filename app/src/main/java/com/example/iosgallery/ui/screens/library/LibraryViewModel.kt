@@ -57,6 +57,6 @@ class LibraryViewModel(app: Application, savedState: SavedStateHandle) : Android
 
     companion object {
         const val MIN_COLUMNS = 2
-        const val MAX_COLUMNS = 4
+        const val MAX_COLUMNS = 5
     }
 }
